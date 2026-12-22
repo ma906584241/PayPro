@@ -32,6 +32,8 @@ import org.springframework.validation.annotation.Validated;
 import org.springframework.web.bind.annotation.*;
 
 import javax.servlet.http.HttpServletRequest;
+import java.nio.charset.StandardCharsets;
+import java.security.MessageDigest;
 import java.util.Date;
 import java.util.concurrent.TimeUnit;
 
@@ -72,6 +74,22 @@ public class OrderController {
     @Autowired
     PayProConfig payProConfig;
 
+    private static boolean matchesSecret(String provided, String expected) {
+        if (StringUtils.isBlank(provided) || StringUtils.isBlank(expected)) {
+            return false;
+        }
+        return MessageDigest.isEqual(
+                provided.getBytes(StandardCharsets.UTF_8),
+                expected.getBytes(StandardCharsets.UTF_8)
+        );
+    }
+
+    private String configuredAdminToken() {
+        return payProConfig != null && payProConfig.getToken() != null
+                ? payProConfig.getToken().getValue()
+                : null;
+    }
+
     @RequestMapping(value = "/order/list")
     @ApiOperation(value = "获取支付数据列表")
     @ResponseBody
@@ -89,6 +107,9 @@ public class OrderController {
             order = orderService.getOrderById(id);
         }catch (Exception e){
             return ResponseVO.errorResponse("获取支付数据失败");
+        }
+        if (order == null) {
+            return ResponseVO.errorResponse(404, "订单不存在");
         }
 
         // 检查订单是否已过期
@@ -114,7 +135,7 @@ public class OrderController {
 
         /** 比对连接上的token和redis中的是否一致*/
         String temp = redisTemplate.opsForValue().get(id);
-        if(!token.equals(temp)){
+        if (!matchesSecret(token, temp)) {
             return ResponseVO.errorResponse("无效的Token或链接");
         }
         Order order = null;
@@ -123,6 +144,9 @@ public class OrderController {
         }catch (Exception e){
             StaticLog.error(e);
             return ResponseVO.errorResponse("获取支付数据失败");
+        }
+        if (order == null) {
+            return ResponseVO.errorResponse(404, "订单不存在");
         }
         return ResponseVO.successResponse(order);
     }
@@ -145,16 +169,35 @@ public class OrderController {
                                   @RequestParam String token){
 
         String temp = redisTemplate.opsForValue().get(id);
-        if(!token.equals(temp)){
+        if (!matchesSecret(token, temp)) {
             return ResponseVO.errorResponse("无效的Token或链接");
         }
 
         try {
-            order.setId(getOrderId(order.getId()));
-            Order p = orderService.getOrderById(getOrderId(order.getId()));
-            order.setState(p.getState());
-            order.setCreateTime(StringUtils.getDate(order.getTime()));
-            orderService.updateOrder(order);
+            // Strictly update the token-verified order id and only allow-listed editable fields
+            Order existing = orderService.getOrderById(getOrderId(id));
+            if (existing == null) {
+                return ResponseVO.errorResponse(404, "订单不存在");
+            }
+            if (order.getNickName() != null) {
+                existing.setNickName(order.getNickName());
+            }
+            if (order.getMoney() != null) {
+                existing.setMoney(order.getMoney());
+            }
+            if (StringUtils.isNotBlank(order.getPayType())) {
+                existing.setPayType(order.getPayType());
+            }
+            if (order.getDescription() != null) {
+                existing.setDescription(order.getDescription());
+            }
+            if (order.getEmail() != null) {
+                existing.setEmail(order.getEmail());
+            }
+            if (StringUtils.isNotBlank(order.getTime())) {
+                existing.setCreateTime(StringUtils.getDate(order.getTime()));
+            }
+            orderService.updateOrder(existing);
         }catch (Exception e){
             return ResponseVO.errorResponse("编辑支付订单失败");
         }
@@ -174,13 +217,13 @@ public class OrderController {
                          @RequestParam String myToken,
                          Model model){
 
-        String temp=redisTemplate.opsForValue().get(id);
-        if(!token.equals(temp)){
-            model.addAttribute("errorMsg","无效的Token或链接");
+        String temp = redisTemplate.opsForValue().get(id);
+        if (!matchesSecret(token, temp)) {
+            model.addAttribute("errorMsg", "无效的Token或链接");
             return "error";
         }
-        if(!myToken.equals(payProConfig.getToken().getValue())){
-            model.addAttribute("errorMsg","您未通过二次验证");
+        if (!matchesSecret(myToken, configuredAdminToken())) {
+            model.addAttribute("errorMsg", "您未通过二次验证");
             return "error";
         }
         try {
@@ -203,20 +246,23 @@ public class OrderController {
                           Model model){
 
         String temp = redisTemplate.opsForValue().get(id);
-        if(!token.equals(temp)){
-            model.addAttribute("errorMsg","无效的Token或链接");
+        if (!matchesSecret(token, temp)) {
+            model.addAttribute("errorMsg", "无效的Token或链接");
             return "error";
         }
-        if(!myToken.equals(payProConfig.getToken().getValue())){
-            model.addAttribute("errorMsg","您未通过二次验证");
+        if (!matchesSecret(myToken, configuredAdminToken())) {
+            model.addAttribute("errorMsg", "您未通过二次验证");
             return "error";
         }
         try {
-            orderService.changeOrderState(getOrderId(id), OrderStatesEnum.FAIL_PAY.getState());
-            //通知回调
             Order order = orderService.getOrderById(getOrderId(id));
-            if(StringUtils.isNotBlank(order.getEmail())&&EmailUtils.checkEmail(order.getEmail())){
-                emailUtils.sendTemplateMail(payProConfig.getEmail().getSender(),order.getEmail(),"【" + payProConfig.getTitle() + "】支付失败通知","order-fail",order);
+            if (order == null) {
+                model.addAttribute("errorMsg", "订单不存在");
+                return "error";
+            }
+            orderService.changeOrderState(getOrderId(id), OrderStatesEnum.FAIL_PAY.getState());
+            if (StringUtils.isNotBlank(order.getEmail()) && EmailUtils.checkEmail(order.getEmail())) {
+                emailUtils.sendTemplateMail(payProConfig.getEmail().getSender(), order.getEmail(), "【" + payProConfig.getTitle() + "】支付失败通知", "order-fail", order);
             }
         }catch (Exception e){
             model.addAttribute("errorMsg","处理数据出错");
@@ -233,14 +279,13 @@ public class OrderController {
                                  @RequestParam String token){
 
         String temp = redisTemplate.opsForValue().get(id);
-        if(!token.equals(temp)){
+        if (!matchesSecret(token, temp)) {
             return ResponseVO.errorResponse("无效的Token或链接");
         }
         try {
-            //通知回调
             Order order = orderService.getOrderById(getOrderId(id));
-            if(StringUtils.isNotBlank(order.getEmail())&&EmailUtils.checkEmail(order.getEmail())){
-                // 删除订单取消发邮件
+            if (order == null) {
+                return ResponseVO.errorResponse(404, "订单不存在");
             }
             orderService.delOrder(getOrderId(id));
         }catch (Exception e){
@@ -261,7 +306,7 @@ public class OrderController {
                                     @RequestParam(required = false) String end,
                                     @RequestParam String myToken){
 
-        if(!payProConfig.getToken().getValue().equals(myToken)){
+        if (!matchesSecret(myToken, configuredAdminToken())) {
             return ResponseVO.errorResponse("二次密码验证不正确");
         }
         return ResponseVO.successResponse(orderService.statistic(type, start, end));

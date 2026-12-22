@@ -50,6 +50,11 @@ public interface OrderService {
     int changeOrderState(String id,Integer state);
 
     /**
+     * 仅将待支付订单(0)原子更新为已扫码(4)，不覆盖已终结状态
+     */
+    int markOrderScanned(String id);
+
+    /**
      * 删除除捐赠和审核中以外的数据支付
      * @param id
      * @return
