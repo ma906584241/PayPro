@@ -13,7 +13,8 @@ import java.util.Random;
  */
 public class StringUtils {
 
-    private static SimpleDateFormat dateFormat =  new SimpleDateFormat("yyyy-MM-dd HH:mm:ss");
+    private static final ThreadLocal<SimpleDateFormat> DATE_FORMAT =
+            ThreadLocal.withInitial(() -> new SimpleDateFormat("yyyy-MM-dd HH:mm:ss"));
 
     /**
      * 格式化 日期 yyyy-MM-dd HH:mm:ss
@@ -22,9 +23,9 @@ public class StringUtils {
      */
     public static String getTimeStamp(Date date){
         if(date == null){
-            return dateFormat.format(new Date());
+            return DATE_FORMAT.get().format(new Date());
         } else {
-            return dateFormat.format(date);
+            return DATE_FORMAT.get().format(date);
         }
     }
 
@@ -34,13 +35,14 @@ public class StringUtils {
      * @return
      */
     public static Date getDate(String time){
-
-        try {
-            return dateFormat.parse(time);
-        } catch (ParseException e) {
-            e.printStackTrace();
+        if (isBlank(time)) {
+            return new Date();
         }
-        return new Date();
+        try {
+            return DATE_FORMAT.get().parse(time);
+        } catch (ParseException e) {
+            return new Date();
+        }
     }
 
     /**

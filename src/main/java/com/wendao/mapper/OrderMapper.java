@@ -30,6 +30,9 @@ public interface OrderMapper extends BaseMapper<Order> {
     @Update("UPDATE t_order SET state = 1, update_time = NOW() WHERE id = #{id} AND state IN (0, 4)")
     int approveOrder(@Param("id") String id);
 
+    @Update("UPDATE t_order SET state = 4, update_time = NOW() WHERE id = #{id} AND state = 0")
+    int markOrderScanned(@Param("id") String id);
+
     @Select("select * from t_order where state = #{state} "
             + "and ((expire_time is not null and expire_time < now()) "
             + "or (expire_time is null and create_time < #{expireTime}))")

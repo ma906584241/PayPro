@@ -40,14 +40,14 @@ spring:
     maxWait: 60000
     minEvictableIdleTimeMillis: 300000
     minIdle: 5
-    password: ${DB_PASSWORD:Frfr46467979+}
+    password: ${DB_PASSWORD:}
     poolPreparedStatements: true
     testOnBorrow: false
     testOnReturn: false
     testWhileIdle: true
     timeBetweenEvictionRunsMillis: 60000
     type: com.alibaba.druid.pool.DruidDataSource
-    url: ${DB_URL:jdbc:mysql://81.71.9.142:27887/pay-test?useSSL=false&characterEncoding=utf-8&serverTimezone=GMT%2B8}
+    url: ${DB_URL:jdbc:mysql://127.0.0.1:3306/pay?useSSL=false&characterEncoding=utf-8&serverTimezone=GMT%2B8}
     username: ${DB_USERNAME:root}
     validationQuery: SELECT 1 FROM DUAL
   redis:
@@ -92,7 +92,7 @@ paypro:
     # 防炸库缓存验证(分钟)
     ipExpire: 2
   token:
-    value: 123
+    value: ${PAYPRO_TOKEN:}
     expire: 14
   qrCodeNum: 2
   decrement:
@@ -100,7 +100,7 @@ paypro:
     maxCount: 2
     step: 0.01
   openapi:
-    secret: your_openapi_secret_key_here
+    secret: ${PAYPRO_OPENAPI_SECRET:}
   products:
     - id: 1
       product-name: "实例产品,演示效果"

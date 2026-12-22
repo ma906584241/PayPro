@@ -1,6 +1,7 @@
 package com.wendao.service.impl;
 
-import cn.hutool.http.HttpUtil;
+import cn.hutool.http.HttpRequest;
+import cn.hutool.http.HttpResponse;
 import com.wendao.config.PayProConfig;
 import com.wendao.entity.Order;
 import com.wendao.exception.ApiException;
@@ -39,6 +40,8 @@ import org.springframework.web.util.UriComponentsBuilder;
 
 import javax.servlet.http.HttpServletRequest;
 import java.math.BigDecimal;
+import java.math.RoundingMode;
+import java.net.URI;
 import java.util.*;
 import java.util.concurrent.TimeUnit;
 
@@ -76,6 +79,9 @@ public class OrderServiceImpl implements OrderService {
     @Override
     public Order getOrderById(String id) {
         Order byId = orderMapper.selectById(id);
+        if (byId == null) {
+            return null;
+        }
         byId.setTime(StringUtils.getTimeStamp(byId.getCreateTime()));
         return byId;
     }
@@ -107,10 +113,21 @@ public class OrderServiceImpl implements OrderService {
     public int changeOrderState(String id, Integer state) {
 
         Order pay = getOrderById(id);
+        if (pay == null) {
+            return 0;
+        }
         pay.setState(state);
         pay.setUpdateTime(new Date());
         orderMapper.updateById(pay);
         return 1;
+    }
+
+    @Override
+    public int markOrderScanned(String id) {
+        if (StringUtils.isBlank(id)) {
+            return 0;
+        }
+        return orderMapper.markOrderScanned(id);
     }
 
     @Override
@@ -303,7 +320,21 @@ public class OrderServiceImpl implements OrderService {
         }
         pay.setState(OrderStatesEnum.SUCCESS_PAY.getState());
         if ("OPENAPI".equals(pay.getOrderSource())) {
-            callbackFaka(pay.getNotifyUrl(),pay.getId(),pay.getMoney(),pay.getPayNum());
+            final String notifyUrl = pay.getNotifyUrl();
+            final String orderNo = pay.getId();
+            final BigDecimal amount = pay.getMoney();
+            final String payNum = pay.getPayNum();
+            Runnable callbackTask = () -> callbackFaka(notifyUrl, orderNo, amount, payNum);
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronizationAdapter() {
+                    @Override
+                    public void afterCommit() {
+                        callbackTask.run();
+                    }
+                });
+            } else {
+                callbackTask.run();
+            }
         } else if (StringUtils.isNotBlank(pay.getEmail()) && EmailUtils.checkEmail(pay.getEmail())) {
             pay.setTime(DateUtil.formatDateTime(pay.getCreateTime()));
             Runnable receipt = () -> emailUtils.sendTemplateMail(payProConfig.getEmail().getSender(),
@@ -324,44 +355,49 @@ public class OrderServiceImpl implements OrderService {
 
     @Override
     public IPage<Order> list(GetOrderListReq req) {
+        GetOrderListReq safeReq = req != null ? req : new GetOrderListReq();
+        int pageIndex = safeReq.getPageIndex() == null ? 1 : Math.max(1, safeReq.getPageIndex());
+        int pageSize = safeReq.getPageSize() == null ? 10 : Math.min(50, Math.max(1, safeReq.getPageSize()));
 
         LambdaQueryWrapper<Order> wrapper = Wrappers.lambdaQuery();
-        wrapper.in(Order::getState, req.getStates());
-        if (StringUtils.isNotBlank(req.getOrderBy())) {
+        // Public list endpoint must only expose approved display orders (state = 1)
+        wrapper.eq(Order::getState, OrderStatesEnum.SUCCESS_PAY.getState());
 
-            if (req.getOrder().equals("createTime")) {
-                if (req.getOrder().equals("desc")) {
+        if (StringUtils.isNotBlank(safeReq.getOrderBy())) {
+            boolean isDesc = !"asc".equalsIgnoreCase(safeReq.getOrder());
+            if ("createTime".equals(safeReq.getOrderBy())) {
+                if (isDesc) {
                     wrapper.orderByDesc(Order::getCreateTime);
                 } else {
                     wrapper.orderByAsc(Order::getCreateTime);
                 }
-            }
-
-            if (req.getOrder().equals("money")) {
-                if (req.getOrder().equals("desc")) {
+            } else if ("money".equals(safeReq.getOrderBy())) {
+                if (isDesc) {
                     wrapper.orderByDesc(Order::getMoney);
                 } else {
                     wrapper.orderByAsc(Order::getMoney);
                 }
             }
+        } else {
+            wrapper.orderByDesc(Order::getCreateTime);
         }
 
-        if (StringUtils.isNotBlank(req.getKeyword())) {
-            //字符串类型的处理，统一全部like查询
-            wrapper.like(Order::getEmail, req.getKeyword());
-            wrapper.or().like(Order::getNickName, req.getKeyword());
-        }
-        Page<Order> page = new Page<>(req.getPageIndex(), req.getPageSize());
+        Page<Order> page = new Page<>(pageIndex, pageSize);
         Page<Order> payPage = orderMapper.selectPage(page, wrapper);
 
         for (Order record : payPage.getRecords()) {
-            // 屏蔽隐私数据
+            // 屏蔽所有隐私与内部集成字段，仅保留公开展示所需字段
             record.setId("");
             record.setEmail("");
+            record.setNickName("");
+            record.setDescription("");
             record.setPayNum(null);
             record.setMobile(null);
             record.setCustom(null);
             record.setDevice(null);
+            record.setNotifyUrl(null);
+            record.setUserId(null);
+            record.setDownloadUrl(null);
         }
         return payPage;
     }
@@ -383,6 +419,10 @@ public class OrderServiceImpl implements OrderService {
 
         if (req.getAmount().compareTo(new BigDecimal("100000")) > 0) {
             throw new ApiException(ApiException.ErrorCode.AMOUNT_ERROR, "金额超出限制，单笔订单不能超过100000元");
+        }
+
+        if (StringUtils.isNotBlank(req.getNotifyUrl()) && !isValidHttpUrl(req.getNotifyUrl())) {
+            throw new ApiException(ApiException.ErrorCode.INVALID_PARAM, "回调地址必须为有效的 http/https URL");
         }
 
         Order existingOrder = orderMapper.selectById(req.getOrderNo());
@@ -499,8 +539,8 @@ public class OrderServiceImpl implements OrderService {
                     formattedAmount + "/" + actualFormattedAmount + "/" + i + ".png";
             req.setCustom(true);
         } else {
-            boolean b = checkQrFileExists(req.getPayType(), req.getAmount(), i);
-            if (!b) {
+            boolean qrExists = checkQrFileExists(req.getPayType(), req.getAmount(), i);
+            if (qrExists) {
                 qrUrl = payProConfig.getSite() + "/assets/qr/" + req.getPayType() + "/" +
                         formattedAmount + "/" + i + ".png";
                 req.setCustom(false);
@@ -591,16 +631,76 @@ public class OrderServiceImpl implements OrderService {
     }
 
 
+    private static boolean isValidHttpUrl(String rawUrl) {
+        if (StringUtils.isBlank(rawUrl)) {
+            return false;
+        }
+        try {
+            URI uri = URI.create(rawUrl.trim());
+            String scheme = uri.getScheme();
+            return ("http".equalsIgnoreCase(scheme) || "https".equalsIgnoreCase(scheme))
+                    && StringUtils.isNotBlank(uri.getHost());
+        } catch (IllegalArgumentException e) {
+            return false;
+        }
+    }
+
     public void callbackFaka(String notifyUrl, String orderNo, BigDecimal amount, String payNum) {
+        if (!isValidHttpUrl(notifyUrl)) {
+            log.warn("跳过 OpenAPI 回调：notifyUrl 无效或为空, orderNo={}", orderNo);
+            return;
+        }
+        String formattedAmount = amount != null
+                ? amount.setScale(2, RoundingMode.HALF_UP).toPlainString()
+                : "";
         Map<String, Object> params = new TreeMap<>();
         params.put("orderNo", orderNo);
-        params.put("amount", amount);
+        params.put("amount", formattedAmount);
         params.put("payNum", payNum);
 
-        // 生成签名
+        // 签名与 JSON 报文均使用两位小数字符串，避免不同语言 JSON 解析浮点截断（如 9.90 -> 9.9）导致验签失败
         String sign = openApiSignUtil.generateSign(params);
         params.put("sign", sign);
-        HttpUtil.post(notifyUrl, com.alibaba.fastjson2.JSONObject.toJSONString(params));
+        String payload = com.alibaba.fastjson2.JSONObject.toJSONString(params);
+
+        for (int attempt = 1; attempt <= 2; attempt++) {
+            try {
+                CallbackHttpResult result = sendCallbackHttp(notifyUrl.trim(), payload);
+                if (result.statusCode >= 200 && result.statusCode < 300
+                        && !"fail".equalsIgnoreCase(result.body != null ? result.body.trim() : "")) {
+                    log.info("OpenAPI 回调成功: orderNo={}, status={}, attempt={}", orderNo, result.statusCode, attempt);
+                    return;
+                }
+                log.warn("OpenAPI 回调返回异常: orderNo={}, status={}, body={}, attempt={}",
+                        orderNo, result.statusCode, result.body, attempt);
+            } catch (Exception e) {
+                log.error("OpenAPI 回调发送失败: orderNo={}, attempt={}", orderNo, attempt, e);
+            }
+        }
+    }
+
+    protected CallbackHttpResult sendCallbackHttp(String notifyUrl, String payload) {
+        try (HttpResponse resp = HttpRequest.post(notifyUrl)
+                .header("Content-Type", "application/json; charset=utf-8")
+                .body(payload)
+                .timeout(10000)
+                .execute()) {
+            String body = resp.body();
+            if (body != null && body.length() > 200) {
+                body = body.substring(0, 200);
+            }
+            return new CallbackHttpResult(resp.getStatus(), body);
+        }
+    }
+
+    public static class CallbackHttpResult {
+        final int statusCode;
+        final String body;
+
+        public CallbackHttpResult(int statusCode, String body) {
+            this.statusCode = statusCode;
+            this.body = body;
+        }
     }
     // ==================== 减额匹配相关方法 ====================
 
